@@ -42,7 +42,7 @@ import {
   decomposeUnrealized,
 } from '@quovibe/engine';
 import { safeDecimal, convertAmountFromDb } from './unit-conversion';
-import { inheritTransferCostBasis } from './perf-helpers/transfer-cost';
+import { inheritTransferCostBasis, isInternalTransferLeg } from './perf-helpers/transfer-cost';
 import { buildRateMap, getRate } from './fx.service';
 import {
   getRateFromMap,
@@ -536,8 +536,14 @@ function computeDailyMarketValues(
 ): Map<string, Decimal> {
   let shares = new Decimal(0);
 
+  // Both loops below assume chronological input (early `break`, and an index
+  // that only advances on an exact date match). Sort defensively — stable, so
+  // same-day ordering from the caller is preserved — so that a single
+  // out-of-order row can never stall every later transaction.
+  const sortedTxs = [...secTxs].sort((a, b) => a.date.localeCompare(b.date));
+
   // Accumulate pre-period shares
-  for (const tx of secTxs) {
+  for (const tx of sortedTxs) {
     if (tx.date >= period.start) break;
     if (tx.shares == null) continue;
     const txShares = safeDecimal(tx.shares).div(1e8);
@@ -548,7 +554,7 @@ function computeDailyMarketValues(
     }
   }
 
-  const inPeriodTxs = secTxs.filter(
+  const inPeriodTxs = sortedTxs.filter(
     (tx) => tx.date >= period.start && tx.date <= period.end,
   );
   let txIndex = 0;
@@ -975,12 +981,23 @@ function computeSecurityPerfInternal(
   ) {
     mergedPriceMap.set(latestPriceDate, latestPrice);
   }
+  // Transfer rows keep their transfer date, so this stays a chronological
+  // stream (holdings, market value and cashflows all walk it by date).
   secTxs = inheritTransferCostBasis(secTxs);
+  // A transfer pair with both legs in scope moves shares between two
+  // securities accounts valued together: no shares, cost or value enters or
+  // leaves the position. Cost consumers must not see it as a sale + purchase;
+  // without it the original acquisition rows keep their own dates, which is
+  // exactly the FIFO lot order of the combined position.
+  const externalTxs = secTxs.filter((tx) => !isInternalTransferLeg(tx));
   const dailyMV = computeDailyMarketValues(secTxs, mergedPriceMap, period);
 
   // Security-level TTWROR/IRR never include taxes (fees are intrinsic,
   // taxes are extrinsic). Use separate cashflows for perf vs display.
-  const perfCashflows = resolveSecurityCashflows(secTxs, securityId, false);
+  // Internal pairs are excluded: as a same-day CFin + CFout they would not
+  // cancel in TTWROR (CFin enters the denominator at the start of the day,
+  // CFout the numerator at its end) and would dampen that day's return.
+  const perfCashflows = resolveSecurityCashflows(externalTxs, securityId, false);
   const snapshots = buildDailySnapshotsWithCarry(perfCashflows, dailyMV, period);
   const ttwrorResult = computeTTWROR(snapshots, periodDays);
 
@@ -1000,7 +1017,7 @@ function computeSecurityPerfInternal(
     periodEnd: period.end,
   });
 
-  const allCostTxs = toCostTransactions(secTxs);
+  const allCostTxs = toCostTransactions(externalTxs);
   const pvResult = computePurchaseValue({
     transactions: allCostTxs,
     costMethod,
@@ -2330,6 +2347,20 @@ export function getPortfolioCalc(
       const secInfo = data.securityInfoMap.get(sr.securityId);
       const secName = secInfo?.name ?? sr.securityId;
       const secIsin = secInfo?.isin;
+      // Every per-security item is emitted in BASE currency, weighted the same
+      // way as the totals above. The panel labels each expandable row with the
+      // portfolio's base currency and treats the items as the decomposition of
+      // that row's total, so an item in the security's native currency is both
+      // mislabeled and unable to sum. Reusing the very locals the totals are
+      // built from (`unrealizedBase`, `realizedBase`, `mvbBase`, `mveBase`,
+      // each × `sw`) keeps Σ items === total by construction rather than by a
+      // second conversion that has to be kept in sync.
+      //
+      // The zero-guards stay on the native values: whether a security belongs
+      // in the list is an economic question, and an unresolved FX rate
+      // coalesces its base value to 0 without meaning "nothing happened".
+      // Totals coalesce identically, so the sum identity survives either way.
+
       // Capital gain item (unrealized gains per security).
       // Exclude fully-sold securities (mve=0 and no unrealized gain) — they belong
       // only in realizedGains.items.
@@ -2338,10 +2369,11 @@ export function getPortfolioCalc(
           securityId: sr.securityId,
           name: secName,
           isin: secIsin,
-          unrealizedGain: sr.unrealizedGain.toString(),
-          foreignCurrencyGains: sr.foreignCurrencyGains.toString(),
-          initialValue: sr.mvb.toString(),
-          finalValue: sr.mve.toString(),
+          unrealizedGain: unrealizedBase.times(sw).toString(),
+          // Already base ccy — computeCurrencyGains returns nativeCost × Δrate.
+          foreignCurrencyGains: sr.foreignCurrencyGains.times(sw).toString(),
+          initialValue: mvbBase.times(sw).toString(),
+          finalValue: mveBase.times(sw).toString(),
         });
       }
 
@@ -2353,13 +2385,24 @@ export function getPortfolioCalc(
             (tx.type === TransactionType.SELL || tx.type === TransactionType.DELIVERY_OUTBOUND) &&
             tx.shares != null && tx.shares > 0,
         );
-        const proceeds = sellTxs.reduce((sum, tx) => sum.plus(getGrossAmount(tx)), new Decimal(0));
-        const costAtPeriodStart = proceeds.minus(sr.realizedGain);
+        // Proceeds are the cash the deposit leg actually received, converted at
+        // each sale's own date — the number the user can tie back to the
+        // transaction list. `realizedGainBase` is the period-end-uniform
+        // projection the row total uses, so `costAtPeriodStart` stays a derived
+        // plug that closes `proceeds − cost = gain` within one currency.
+        const proceeds = sellTxs.reduce((sum, tx) => {
+          const converted = txAmountToBase(
+            getGrossAmount(tx), tx.currencyCode ?? baseCurrency, baseCurrency, rateMaps, tx.date,
+          );
+          return converted != null ? sum.plus(converted) : sum;
+        }, new Decimal(0)).times(sw);
+        const realizedGainBase = realizedBase.times(sw);
+        const costAtPeriodStart = proceeds.minus(realizedGainBase);
         realizedGainItems.push({
           securityId: sr.securityId,
           name: secName,
           isin: secIsin,
-          realizedGain: sr.realizedGain.toString(),
+          realizedGain: realizedGainBase.toString(),
           proceeds: proceeds.toString(),
           costAtPeriodStart: costAtPeriodStart.toString(),
         });

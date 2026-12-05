@@ -14,6 +14,29 @@ interface InternalLot {
 }
 
 /**
+ * Annotation added to the synthetic transfer rows emitted by
+ * {@link inheritTransferCostBasis}.
+ *
+ * `internalTransfer` is true on both legs of a pair whose OUT and IN rows are
+ * both in scope. Such a pair moves shares between two securities accounts
+ * that are valued together, so for the combined position it is neither a
+ * cashflow nor a trade: consumers drop it (lot ledgers, period-rebased cost)
+ * or net it (cashflows). The original acquisition rows keep their own dates,
+ * so dropping the pair preserves FIFO lot order exactly. Unpaired legs
+ * (account-filtered views) stay unflagged and remain real inflows/outflows.
+ */
+export interface TransferAnnotations {
+  internalTransfer?: boolean;
+}
+
+export type TransferAnnotatedTx = TransactionWithUnits & TransferAnnotations;
+
+/** True for both legs of a SECURITY_TRANSFER pair whose two sides are in scope. */
+export function isInternalTransferLeg(tx: TransactionWithUnits): boolean {
+  return (tx as TransferAnnotatedTx).internalTransfer === true;
+}
+
+/**
  * PP-parity pre-processor for SECURITY_TRANSFER pairs.
  *
  * Walks `secTxs` (all rows for a single security, already projected to
@@ -23,11 +46,14 @@ interface InternalLot {
  *   - INBOUND leg: inherits source lots (one row per sub-lot); pushes them
  *     onto the destination account's ledger.
  *
- * Emitted rows:
+ * Emitted rows (in chronological order — `date` is never rewritten):
  *   - SECURITY_TRANSFER_INBOUND  — type rewritten; `amount` = inherited
- *     carrying cost; `shares` = lot's raw share count (× 10^8).
+ *     carrying cost; `shares` = lot's raw share count (× 10^8). `date`
+ *     stays the transfer date: the destination does not hold the shares
+ *     before the transfer happens.
  *   - SECURITY_TRANSFER_OUTBOUND — type rewritten; `amount` = total
  *     carrying cost of consumed lots.
+ *   - Both legs of a pair found in scope carry `internalTransfer: true`.
  *   - All other types pass through unchanged.
  *
  * Idempotent: rows already typed SECURITY_TRANSFER_INBOUND / _OUTBOUND
@@ -78,25 +104,30 @@ export function inheritTransferCostBasis(
     return consumed;
   }
 
-  // Pending outbound lots queued by date+shares key; dequeued FIFO by
+  // Pending outbound legs queued by date+shares key; dequeued FIFO by
   // the matching inbound. Queue handles multiple same-date transfers of
   // the same share count (separate source accounts) without key collision.
-  const pendingOutbound = new Map<string, InternalLot[][]>();
+  interface PendingOutbound {
+    lots: InternalLot[];
+    /** The emitted OUTBOUND row, flagged as internal once its inbound pairs. */
+    row: TransferAnnotatedTx;
+  }
+  const pendingOutbound = new Map<string, PendingOutbound[]>();
 
-  function enqueue(date: string, sharesRaw: number, lots: InternalLot[]): void {
+  function enqueue(date: string, sharesRaw: number, entry: PendingOutbound): void {
     const key = `${date}|${sharesRaw}`;
     const q = pendingOutbound.get(key) ?? [];
-    q.push(lots);
+    q.push(entry);
     pendingOutbound.set(key, q);
   }
 
-  function dequeue(date: string, sharesRaw: number): InternalLot[] {
+  function dequeue(date: string, sharesRaw: number): PendingOutbound | undefined {
     const key = `${date}|${sharesRaw}`;
     const q = pendingOutbound.get(key);
-    if (!q || q.length === 0) return [];
-    const lots = q.shift()!;
+    if (!q || q.length === 0) return undefined;
+    const entry = q.shift()!;
     if (q.length === 0) pendingOutbound.delete(key);
-    return lots;
+    return entry;
   }
 
   const result: TransactionWithUnits[] = [];
@@ -133,30 +164,37 @@ export function inheritTransferCostBasis(
             (sum, lot) => sum.plus(lot.shares.times(lot.pricePerShare)),
             new Decimal(0),
           );
-          enqueue(tx.date, sharesRaw, consumed);
-          result.push({
+          const outRow: TransferAnnotatedTx = {
             ...tx,
             type: TransactionType.SECURITY_TRANSFER_OUTBOUND,
             amount: carryingCost.toNumber(),
-          });
+          };
+          enqueue(tx.date, sharesRaw, { lots: consumed, row: outRow });
+          result.push(outRow);
         } else if (direction === 'IN') {
-          const inheritedLots = dequeue(tx.date, sharesRaw);
+          const pending = dequeue(tx.date, sharesRaw);
+          const inheritedLots = pending?.lots ?? [];
 
           if (inheritedLots.length === 0) {
             // No matching outbound in scope (destination-only view or unpaired data).
             // Emit with zero cost so shares are counted correctly without crashing.
             result.push({ ...tx, type: TransactionType.SECURITY_TRANSFER_INBOUND });
           } else {
+            // Both legs in scope: the pair is internal to the valued position.
+            pending!.row.internalTransfer = true;
             for (const lot of inheritedLots) {
               const lotCost = lot.shares.times(lot.pricePerShare).toNumber();
               const lotSharesRaw = lot.shares.times(1e8).toNumber();
-              result.push({
+              const inRow: TransferAnnotatedTx = {
                 ...tx,
                 type: TransactionType.SECURITY_TRANSFER_INBOUND,
-                date: lot.date, // original acquisition date — preserves FIFO lot order in engine
+                // `date` stays the transfer date: the shares are not held
+                // in the destination account before the transfer happens.
+                internalTransfer: true,
                 shares: lotSharesRaw,
                 amount: lotCost,
-              });
+              };
+              result.push(inRow);
               pushLot(accountId, lot);
             }
           }
