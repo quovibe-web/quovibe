@@ -1,7 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { TransactionType } from '@quovibe/shared';
 import type { TransactionWithUnits } from '@quovibe/shared';
-import { inheritTransferCostBasis } from '../transfer-cost';
+import { inheritTransferCostBasis, isInternalTransferLeg } from '../transfer-cost';
 
 // 100 shares raw = 100 × 1e8
 const S = (n: number): number => Math.round(n * 1e8);
@@ -160,11 +160,12 @@ describe('inheritTransferCostBasis — no matching outbound (destination-only vi
   });
 });
 
-describe('inheritTransferCostBasis — lot date preservation (FIFO parity)', () => {
-  it('INBOUND rows carry original BUY date, not transfer date', () => {
-    // BUY on Jan 10 in A; transfer on Mar 1 to B.
-    // INBOUND row must have date='2024-01-10' so computeFIFO orders it
-    // correctly relative to BUYs in B that happened between Jan and Mar.
+describe('inheritTransferCostBasis — transfer date preservation', () => {
+  it('INBOUND rows keep the transfer date, not the original BUY date', () => {
+    // BUY on Jan 10 in A; transfer on Mar 1 to B. The destination does not
+    // hold the shares before Mar 1, so the INBOUND row must stay on Mar 1.
+    // FIFO lot order is preserved by the original BUY row, which keeps its
+    // own date (internal pairs are dropped by cost consumers).
     const txs = [
       makeTx({ type: TransactionType.BUY,               date: '2024-01-10', accountId: 'A', shares: S(100), amount: 1000 }),
       makeTx({ type: TransactionType.SECURITY_TRANSFER, date: '2024-03-01', accountId: 'A', shares: S(100), transferDirection: 'OUT' }),
@@ -174,10 +175,10 @@ describe('inheritTransferCostBasis — lot date preservation (FIFO parity)', () 
     const result = inheritTransferCostBasis(txs);
     const inbound = result.filter((t) => t.type === TransactionType.SECURITY_TRANSFER_INBOUND);
     expect(inbound).toHaveLength(1);
-    expect(inbound[0].date).toBe('2024-01-10'); // original BUY date, not '2024-03-01'
+    expect(inbound[0].date).toBe('2024-03-01');
   });
 
-  it('multi-lot transfer: each INBOUND row carries its own BUY date', () => {
+  it('multi-lot transfer: every INBOUND row is dated on the transfer date', () => {
     const txs = [
       makeTx({ type: TransactionType.BUY,               date: '2024-01-10', accountId: 'A', shares: S(30), amount: 300 }),
       makeTx({ type: TransactionType.BUY,               date: '2024-02-01', accountId: 'A', shares: S(20), amount: 250 }),
@@ -188,8 +189,66 @@ describe('inheritTransferCostBasis — lot date preservation (FIFO parity)', () 
     const result = inheritTransferCostBasis(txs);
     const inbound = result.filter((t) => t.type === TransactionType.SECURITY_TRANSFER_INBOUND);
     expect(inbound).toHaveLength(2);
-    expect(inbound[0].date).toBe('2024-01-10');
-    expect(inbound[1].date).toBe('2024-02-01');
+    expect(inbound.map((t) => t.date)).toEqual(['2024-03-01', '2024-03-01']);
+  });
+});
+
+describe('inheritTransferCostBasis — chronological output', () => {
+  it('emits rows in date order so later transactions are never shadowed by a transfer', () => {
+    // BUY 10 in A, transfer 4 A→B, BUY 2 in B (later). The output must stay
+    // sorted by `date` — chronological consumers walk it with a cursor.
+    const txs = [
+      makeTx({ type: TransactionType.BUY,               date: '2024-01-10', accountId: 'A', shares: S(10), amount: 100 }),
+      makeTx({ type: TransactionType.SECURITY_TRANSFER, date: '2024-05-05', accountId: 'A', shares: S(4),  transferDirection: 'OUT' }),
+      makeTx({ type: TransactionType.SECURITY_TRANSFER, date: '2024-05-05', accountId: 'B', shares: S(4),  transferDirection: 'IN'  }),
+      makeTx({ type: TransactionType.BUY,               date: '2024-06-10', accountId: 'B', shares: S(2),  amount: 20 }),
+    ] as TransactionWithUnits[];
+
+    const dates = inheritTransferCostBasis(txs).map((t) => t.date);
+    expect(dates).toEqual(['2024-01-10', '2024-05-05', '2024-05-05', '2024-06-10']);
+  });
+});
+
+describe('inheritTransferCostBasis — internal transfer pairs', () => {
+  it('flags both legs when OUT and IN are in scope', () => {
+    const txs = [
+      makeTx({ type: TransactionType.BUY,               date: '2024-01-10', accountId: 'A', shares: S(30), amount: 300 }),
+      makeTx({ type: TransactionType.BUY,               date: '2024-02-01', accountId: 'A', shares: S(20), amount: 250 }),
+      makeTx({ type: TransactionType.SECURITY_TRANSFER, date: '2024-03-01', accountId: 'A', shares: S(50), transferDirection: 'OUT' }),
+      makeTx({ type: TransactionType.SECURITY_TRANSFER, date: '2024-03-01', accountId: 'B', shares: S(50), transferDirection: 'IN'  }),
+    ] as TransactionWithUnits[];
+
+    const result = inheritTransferCostBasis(txs);
+    const legs = result.filter(
+      (t) => t.type === TransactionType.SECURITY_TRANSFER_INBOUND || t.type === TransactionType.SECURITY_TRANSFER_OUTBOUND,
+    );
+    expect(legs).toHaveLength(3); // 1 OUT + 2 inherited-lot INs
+    expect(legs.every(isInternalTransferLeg)).toBe(true);
+    expect(result.filter((t) => t.type === TransactionType.BUY).some(isInternalTransferLeg)).toBe(false);
+  });
+
+  it('does not flag an INBOUND leg without its OUTBOUND (destination-only view)', () => {
+    const txs = [
+      makeTx({ type: TransactionType.SECURITY_TRANSFER, date: '2024-03-01', accountId: 'B', shares: S(50), transferDirection: 'IN' }),
+    ] as TransactionWithUnits[];
+
+    const [inbound] = inheritTransferCostBasis(txs);
+    expect(inbound.type).toBe(TransactionType.SECURITY_TRANSFER_INBOUND);
+    expect(isInternalTransferLeg(inbound)).toBe(false);
+  });
+
+  it('does not flag an OUTBOUND leg without its INBOUND (source-only view)', () => {
+    const txs = [
+      makeTx({ type: TransactionType.BUY,               date: '2024-01-10', accountId: 'A', shares: S(10), amount: 100 }),
+      makeTx({ type: TransactionType.SECURITY_TRANSFER, date: '2024-03-01', accountId: 'A', shares: S(4),  transferDirection: 'OUT' }),
+    ] as TransactionWithUnits[];
+
+    const outbound = inheritTransferCostBasis(txs).find(
+      (t) => t.type === TransactionType.SECURITY_TRANSFER_OUTBOUND,
+    );
+    expect(outbound).toBeDefined();
+    expect(outbound!.amount).toBeCloseTo(40, 6);
+    expect(isInternalTransferLeg(outbound!)).toBe(false);
   });
 });
 

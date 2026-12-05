@@ -42,7 +42,7 @@ import {
   decomposeUnrealized,
 } from '@quovibe/engine';
 import { safeDecimal, convertAmountFromDb } from './unit-conversion';
-import { inheritTransferCostBasis } from './perf-helpers/transfer-cost';
+import { inheritTransferCostBasis, isInternalTransferLeg } from './perf-helpers/transfer-cost';
 import { buildRateMap, getRate } from './fx.service';
 import {
   getRateFromMap,
@@ -536,8 +536,14 @@ function computeDailyMarketValues(
 ): Map<string, Decimal> {
   let shares = new Decimal(0);
 
+  // Both loops below assume chronological input (early `break`, and an index
+  // that only advances on an exact date match). Sort defensively — stable, so
+  // same-day ordering from the caller is preserved — so that a single
+  // out-of-order row can never stall every later transaction.
+  const sortedTxs = [...secTxs].sort((a, b) => a.date.localeCompare(b.date));
+
   // Accumulate pre-period shares
-  for (const tx of secTxs) {
+  for (const tx of sortedTxs) {
     if (tx.date >= period.start) break;
     if (tx.shares == null) continue;
     const txShares = safeDecimal(tx.shares).div(1e8);
@@ -548,7 +554,7 @@ function computeDailyMarketValues(
     }
   }
 
-  const inPeriodTxs = secTxs.filter(
+  const inPeriodTxs = sortedTxs.filter(
     (tx) => tx.date >= period.start && tx.date <= period.end,
   );
   let txIndex = 0;
@@ -975,12 +981,23 @@ function computeSecurityPerfInternal(
   ) {
     mergedPriceMap.set(latestPriceDate, latestPrice);
   }
+  // Transfer rows keep their transfer date, so this stays a chronological
+  // stream (holdings, market value and cashflows all walk it by date).
   secTxs = inheritTransferCostBasis(secTxs);
+  // A transfer pair with both legs in scope moves shares between two
+  // securities accounts valued together: no shares, cost or value enters or
+  // leaves the position. Cost consumers must not see it as a sale + purchase;
+  // without it the original acquisition rows keep their own dates, which is
+  // exactly the FIFO lot order of the combined position.
+  const externalTxs = secTxs.filter((tx) => !isInternalTransferLeg(tx));
   const dailyMV = computeDailyMarketValues(secTxs, mergedPriceMap, period);
 
   // Security-level TTWROR/IRR never include taxes (fees are intrinsic,
   // taxes are extrinsic). Use separate cashflows for perf vs display.
-  const perfCashflows = resolveSecurityCashflows(secTxs, securityId, false);
+  // Internal pairs are excluded: as a same-day CFin + CFout they would not
+  // cancel in TTWROR (CFin enters the denominator at the start of the day,
+  // CFout the numerator at its end) and would dampen that day's return.
+  const perfCashflows = resolveSecurityCashflows(externalTxs, securityId, false);
   const snapshots = buildDailySnapshotsWithCarry(perfCashflows, dailyMV, period);
   const ttwrorResult = computeTTWROR(snapshots, periodDays);
 
@@ -1000,7 +1017,7 @@ function computeSecurityPerfInternal(
     periodEnd: period.end,
   });
 
-  const allCostTxs = toCostTransactions(secTxs);
+  const allCostTxs = toCostTransactions(externalTxs);
   const pvResult = computePurchaseValue({
     transactions: allCostTxs,
     costMethod,
